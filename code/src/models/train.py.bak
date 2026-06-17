@@ -1,0 +1,597 @@
+import argparse
+import json
+import os
+import random
+import sys
+from datetime import datetime
+# ========== 新增：添加项目根目录到Python路径 ==========
+current_file = os.path.abspath(__file__)
+models_dir = os.path.dirname(current_file)
+project_root = os.path.dirname(models_dir)
+sys.path.insert(0, project_root)
+# ====================================================
+import numpy as np
+import torch
+import torch.nn as nn
+from matplotlib import pyplot as plt
+from sklearn.metrics import normalized_mutual_info_score
+from sklearn.metrics import silhouette_score
+
+from loss import InstanceLoss, ClusterLoss, DDCLoss
+from metric import valid
+from network import Network
+from src.data.dataloader import load_data
+
+import torchvision
+from sklearn.manifold import TSNE
+
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+# Synthetic3d
+# prokaryotic
+# Event8
+# Caltech-3V
+# ccv
+# DHA
+# soccer
+# Flowers17
+
+parser = argparse.ArgumentParser(description='train')
+parser.add_argument('--data_name', default="Caltech-6V")
+parser.add_argument('--seed', default=2025, type=int)
+parser.add_argument("--runs", default=10, type=int)
+parser.add_argument("--epochs", default=200, type=int)
+parser.add_argument('--batch_size', default=128, type=int)  # 128 固定住
+parser.add_argument('--feature_dim', default=256, type=int)
+
+parser.add_argument("--learning_rate", default=0.0003, type=float)
+parser.add_argument("--weight_decay", default=0., type=float)
+
+parser.add_argument('--instance_elin', default=True, type=bool)
+parser.add_argument("--weighting_method", default="MMD", type=str)  # ori MMD
+parser.add_argument('--ddc_sigma', default=0.15, type=float)
+
+parser.add_argument("--instance_temperature", default=0.1, type=float)  # 0.1 固定住
+parser.add_argument("--cluster_temperature", default=1.0, type=float)
+parser.add_argument("--instance_hyper_parameters", default=1.0, type=float)
+parser.add_argument("--cluster_hyper_parameters", default=1.0, type=float)
+
+parser.add_argument("--log_dir", default="../../results", type=str, help="日志保存目录")
+parser.add_argument("--model_dir", default="../../models", type=str, help="模型保存目录")
+
+# ===== 新增参数（质量感知 & 特征视图） =====
+parser.add_argument('--lambda_intra', default=0.1, type=float, help="模态内对比损失系数")
+parser.add_argument('--quality_beta', default=1.5, type=float, help="质量门控幂次 (q_i*q_j)^beta")
+parser.add_argument('--quality_ema', default=0.9, type=float, help="q 的 EMA 系数")
+
+parser.add_argument('--feat_noise_std', default=0.05, type=float, help="feat_view 高斯噪声强度")
+parser.add_argument('--feat_drop_prob', default=0.10, type=float, help="feat_view 随机丢弃概率")
+parser.add_argument('--feat_mix_prob', default=0.20, type=float, help="feat_view 轻量混合概率")
+# ==========================================
+
+args = parser.parse_args()
+
+if args.data_name == 'Caltech-5V':
+    args.instance_hyper_parameters = 1.0
+    args.cluster_hyper_parameters = 1.0
+
+if args.data_name == 'NUSWIDE-OBJECT':
+    args.epochs = 50
+    args.instance_hyper_parameters = 1.0
+    args.cluster_hyper_parameters = 1.0
+
+if args.data_name == 'BDGP':
+    args.epochs = 25
+    args.instance_hyper_parameters = 1.0
+    args.cluster_hyper_parameters = 1.0
+
+
+def set_seed(seed):
+    import torch.backends.cudnn as cudnn
+    print("seed is {}".format(seed))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.random.manual_seed(seed)
+
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    cudnn.enabled = True
+    cudnn.deterministic = True
+    # cudnn.benchmark = False
+
+
+def make_run_tag(args):
+    """把关键超参拼到 run tag 里，并加上时间戳；不改变任何训练行为"""
+    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    tag = (f"{args.data_name}"
+           f"_{ts}"
+           f"_seed{args.seed}"
+           f"_item{args.instance_temperature}"
+           f"_ctem{args.cluster_temperature}"
+           f"_li{args.lambda_intra}"
+           f"_qb{args.quality_beta}"
+           f"qe{args.quality_ema}")
+    return tag
+
+
+def main():
+    # 加载数据集
+    dataset, view_dims, n_views, n_clusters, data_size = load_data(args.data_name)
+
+    train_loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=True,
+        # pin_memory=True,  # [OPT] 提升主机->GPU 供数效率
+        # num_workers=4  # [OPT] 视机器可调；不影响算法
+    )
+
+    # 固定seed
+    set_seed(args.seed)
+
+    os.makedirs(args.log_dir, exist_ok=True)
+    os.makedirs(args.model_dir, exist_ok=True)
+    run_tag = make_run_tag(args)  # 例如：Caltech-6V_fdim256_bs128_lr0.0003_temp0.1_ddc0.15_seed2025_2025-11-02_20-00-00
+    print(f"[INFO] run tag: {run_tag}")
+    base = os.path.join(args.log_dir, f"{run_tag}")
+    log_path = f"{base}.log"
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("# Training Log\n")
+        f.write(json.dumps(vars(args), indent=2, ensure_ascii=False))
+
+    accs = []
+    nmis = []
+    purs = []
+
+    print('========  Trustworthy Contrastive Learning  ========')
+
+    # start run for
+    for run in range(args.runs):
+        print(f"ROUND:{run + 1}")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write("\n\nROUND:{:d}".format(run + 1))
+
+        base_run = os.path.join(args.model_dir, f"{run_tag}_run{run + 1}")
+        best_path = f"{base_run}_best.pth"
+
+        best_acc, best_nmi, best_pur = 0.0, 0.0, 0.0
+
+        # model, optimizer  每一轮重新构造网络
+        model = Network(n_views, n_clusters, view_dims, args.feature_dim)
+        # model = Network(n_views, n_clusters, view_dims, args.feature_dim, use_pro=True)
+        # print(model)
+        model.to(device)
+
+        optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
+        instance_loss = InstanceLoss(args.batch_size, n_clusters, args.instance_temperature, device)
+        cluster_loss = ClusterLoss(n_clusters, args.cluster_temperature, device)
+        ddc_loss = DDCLoss(n_clusters, args.ddc_sigma, device)
+
+        plot_loss = []
+        plot_acc = []
+        plot_nmi = []
+
+        # start epoch for
+        # ===== 新增：模态质量 q 初始化 =====
+        q_prev = torch.full((n_views,), 0.5, device=device)  # 中性起点
+
+        for epoch in range(args.epochs):
+            epoch_loss = 0.0
+            epoch_loss_ins = 0.0
+            epoch_loss_clu = 0.0
+            epoch_loss_ddc = 0.0
+            epoch_loss_intra = 0.0
+
+            intra_losses_this_epoch = [torch.tensor(0.0, device=device) for _ in range(n_views)]  # 暂存每模态 intra
+
+            for batch, (data, _, _) in enumerate(train_loader):
+                for v in range(n_views):
+                    data[v] = data[v].to(device)
+
+                instance, local_pred, ddc_out, ddc_hidden = model(data)
+                # --------- 1) 模态内对比：基于特征空间两视图计算各模态 intra 损失 ---------
+                loss_intra_list = []
+                for i in range(n_views):
+                    z_view1 = feat_view(
+                        instance[i],
+                        noise_std=args.feat_noise_std,
+                        drop_prob=args.feat_drop_prob,
+                        mix_prob=args.feat_mix_prob,
+                        x_pool=instance[i].detach()
+                    )
+                    z_view2 = feat_view(
+                        instance[i],
+                        noise_std=args.feat_noise_std,
+                        drop_prob=args.feat_drop_prob,
+                        mix_prob=args.feat_mix_prob,
+                        x_pool=instance[i].detach()
+                    )
+
+                    li = simclr_intra_loss(z_view1, z_view2, temperature=args.instance_temperature)
+                    loss_intra_list.append(li)
+
+                L_intra_total = torch.stack(loss_intra_list).sum()  # ∑_m L_intra^m
+
+                # --------- 2) 计算“原始”的成对权重（与你原版一致）---------
+                with torch.no_grad():
+                    ins_weight = compute_cluster_relation(local_pred, n_views)
+                    clu_weight = compute_instance_relation(instance, n_views, weighting_method=args.weighting_method)
+
+                # --------- 3) 用模态质量 q 做门控（(q_i q_j)^beta），并归一化 ---------
+                # 先用上一轮 q_prev（稳定），本 epoch 末再更新 q_prev
+                ins_weight_q = apply_quality_gate(ins_weight, q_prev, beta=args.quality_beta)
+                clu_weight_q = apply_quality_gate(clu_weight, q_prev, beta=args.quality_beta)
+
+                # --------- 4) 你的原版对比/聚类主体损失（保持一致，仅换权重）---------
+                w_sub_clu, w_sub_ins, sub_ddc = 0.0, 0.0, 0.0
+
+                for i in range(n_views):
+                    for j in range(i + 1, n_views):
+                        if args.instance_elin:
+                            w_sub_ins += ins_weight_q[i][j] * instance_loss(instance[i], instance[j], ddc_out)
+                        else:
+                            w_sub_ins += ins_weight_q[i][j] * instance_loss(instance[i], instance[j])
+
+                        w_sub_clu += clu_weight_q[i][j] * cluster_loss(local_pred[i], local_pred[j])
+
+                sub_ddc = ddc_loss(ddc_hidden, ddc_out)
+
+                loss = args.instance_hyper_parameters * w_sub_ins + args.cluster_hyper_parameters * w_sub_clu + sub_ddc + args.lambda_intra * L_intra_total
+
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+
+                epoch_loss += loss.item()
+                epoch_loss_ins += w_sub_ins.item()
+                epoch_loss_clu += w_sub_clu.item()
+                epoch_loss_ddc += sub_ddc.item()
+                epoch_loss_intra += L_intra_total.item()
+
+                # 累计本 epoch 的模态内损失（用于更新 q）
+                for i in range(n_views):
+                    intra_losses_this_epoch[i] += loss_intra_list[i].detach()
+
+            # --------- 5) Epoch 末：用本 epoch 的模态内损失更新 q（EMA）---------
+            loss_intra_epoch_avg = [li / len(train_loader) for li in intra_losses_this_epoch]
+            q_prev = update_quality_from_intra(loss_intra_epoch_avg, prev_q=q_prev, ema=args.quality_ema)
+
+            print(f'Epoch {epoch}: Loss = {epoch_loss / len(train_loader):.6f}')
+
+            acc, nmi, pur = valid(run, model, device, dataset, n_views, data_size, epoch)
+            if acc > best_acc:
+                best_acc, best_nmi, best_pur = acc, nmi, pur
+                # state = model.state_dict()
+                best_state = {
+                    "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                    "args": vars(args),
+                    "n_views": n_views,
+                    "n_clusters": n_clusters,
+                    "view_dims": view_dims,
+                    "data_size": data_size,
+                    "epoch": epoch,
+                    "metrics": {"acc": best_acc, "nmi": best_nmi, "pur": best_pur}
+                }
+                torch.save(best_state, best_path)
+
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write("\nepoch {:3d}  total_loss {:12.5f}  loss_instance {:12.5f}  loss_cluster {:12.5f}  loss_ddc {:12.5f}  loss_intra {:12.5f}".format(
+                    epoch,
+                    epoch_loss / args.batch_size,
+                    epoch_loss_ins / args.batch_size,
+                    epoch_loss_clu / args.batch_size,
+                    epoch_loss_ddc / args.batch_size,
+                    epoch_loss_intra / args.batch_size,
+                ))
+                f.write("  ACC {:.4f}  NMI {:.4f}  PUR {:.4f}".format(acc, nmi, pur))
+
+            # 添加画图信息
+            plot_loss.append(epoch_loss / len(train_loader))
+            plot_acc.append(acc)
+            plot_nmi.append(nmi)
+
+        plot(plot_loss, plot_acc, plot_nmi, best_acc, best_nmi)
+
+        print("The best clustering performance: ACC = {:.4f} NMI = {:.4f} PUR = {:.4f}".format(best_acc, best_nmi, best_pur))
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write("\nThe best clustering performance: ACC = {:.4f} NMI = {:.4f} PUR = {:.4f}".format(best_acc, best_nmi, best_pur))
+        accs.append(best_acc)
+        nmis.append(best_nmi)
+        purs.append(best_pur)
+
+    # end run for
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write("\nAll of the ACC: {}".format(accs))
+        f.write("\nAll of the NMI: {}".format(nmis))
+    print("All of the ACC: {}".format(accs))
+    print("All of the NMI: {}".format(nmis))
+
+    # save_result(accs, nmis)
+
+
+# ============== 新增：特征空间视图构造 & 模态内对比 ==============
+
+def feat_view(x, noise_std=0.05, drop_prob=0.1, mix_prob=0.2, x_pool=None):
+    """
+       在“特征空间”上构造两视图，适用于只有中间特征 Z 的场景，不依赖原始 X：
+       - 加性高斯噪声：保持语义，大幅度小（noise_std）
+       - 随机特征丢弃：用二值掩码屏蔽部分维度（drop_prob）
+       - 轻量混合（可选）：与池中的样本（同batch或memory）少量线性混合（mix_prob）
+
+       参数：
+           x:       (B, D) 当前批的基础特征（Z_base,来自 model 的 instance[i]）
+           noise_std: 高斯噪声标准差
+           drop_prob: 随机丢弃特征的概率
+           mix_prob:  发生混合操作的概率（按 batch 级）
+           x_pool:    候选池（建议用当前模态的 Z_base 或者 memory bank做轻量 mix）
+
+       返回：
+           out: (B, D) 构造后的“特征视图”
+    """
+    # 高斯噪声
+    n = torch.randn_like(x) * noise_std
+    # 随机丢弃掩码：mask=1 的位置代表丢弃（不加噪声），此处用 (1-mask) 保留位置加噪
+    mask = (torch.rand_like(x) < drop_prob).float()
+    out = x + n * (1.0 - mask)
+
+    # 可选的轻量 mix：随机选择 x_pool 中样本，与当前 out 按小系数线性组合
+    if x_pool is not None and torch.rand(()) < mix_prob:
+        idx = torch.randint(0, x_pool.size(0), (x.size(0),), device=x.device)
+        lam = torch.rand(x.size(0), 1, device=x.device) * 0.2  # 线性系数 ∈ [0,0.2]
+        out = (1 - lam) * out + lam * x_pool[idx]
+    return out
+
+
+# def one_way_contrast(z_anchor, z_pos, temperature=0.2):
+#     """
+#         单向对比（用于 HL 不对称）：
+#         - z_pos 对梯度停用（detach），防止“弱拖强”
+#         - 只更新 z_anchor 侧的参数，使其向 z_pos 靠拢
+#     """
+#     # stop-grad on positive
+#     z_p = z_pos.detach()
+#     logits = z_anchor @ z_p.t() / temperature
+#     labels = torch.arange(z_anchor.size(0), device=z_anchor.device)
+#     return nn.CrossEntropyLoss()(logits, labels)
+
+
+# def bidirectional(z1, z2, temperature=0.2):
+#     """
+#         双向对比（适用于 HH）：
+#         - 两个方向各进行一次单向对比并平均
+#     """
+#     return 0.5 * (one_way_contrast(z1, z2, temperature) + one_way_contrast(z2, z1, temperature))
+
+
+def simclr_intra_loss(z1, z2, temperature=0.2):
+    """
+    模态内 SimCLR 损失（InfoNCE）：
+    - 输入是同一批样本在特征空间构造的两视图 z1/z2
+    - 正样本对：同 index 的 (z1_i, z2_i)
+    - 负样本对：同批次内其他样本
+    """
+    # z1 = nn.functional.normalize(z1, dim=-1)
+    # z2 = nn.functional.normalize(z2, dim=-1)
+    B = z1.size(0)
+    logits_12 = z1 @ z2.t() / temperature
+    logits_21 = logits_12.t()
+    labels = torch.arange(B, device=z1.device)
+    # 双向交叉熵平均：z1->z2 与 z2->z1
+    return 0.5 * (nn.CrossEntropyLoss()(logits_12, labels) +
+                  nn.CrossEntropyLoss()(logits_21, labels))
+
+
+def _silhouette_safe(x, y):
+    # 小批次或簇数异常时返回 0.5 中性分；距离用余弦更稳
+    x_np = x.detach().cpu().numpy()
+    y_np = y.detach().cpu().numpy()
+    if len(np.unique(y_np)) < 2 or x_np.shape[0] < 10:
+        return 0.5
+    try:
+        s = silhouette_score(x_np, y_np, metric='cosine')
+        # 线性映射到 [0,1]
+        return float((s + 1.0) / 2.0)
+    except Exception:
+        return 0.5
+
+
+def update_quality_from_intra(loss_intra_vec, prev_q=None, ema=0.9):
+    """
+        把各模态的“模态内对比损失”映射为质量 q_m ∈ [0,1]：
+        - 先做模态间 min-max 归一化（损失越低越好）
+        - 用 1 - 归一化损失 作为“质量得分”，再过 sigmoid 稳定尺度
+        - 时间上用 EMA 平滑（避免早期噪声与抖动）
+    """
+    L = torch.stack(loss_intra_vec).detach()  # (M,)
+    Ln = (L - L.min()) / (L.max() - L.min() + 1e-8)
+    score = 1.0 - Ln
+    q_hat = torch.sigmoid(score)  # [0,1]
+    if prev_q is None:
+        return q_hat
+    return ema * prev_q + (1.0 - ema) * q_hat
+
+
+# def update_quality_from_intra(loss_intra_vec, prev_q=None, ema=0.95):
+#     L = torch.stack(loss_intra_vec).detach()
+#     lo = torch.quantile(L, 0.1)
+#     hi = torch.quantile(L, 0.9)
+#     Ln = ((L - lo) / (hi - lo + 1e-8)).clamp(0, 1)  # 截断到[0,1]
+#     q_hat = torch.sigmoid(1.0 - Ln)
+#     return q_hat if prev_q is None else ema * prev_q + (1 - ema) * q_hat
+
+
+# ==================== 质量门控：后乘 (q_i*q_j)^beta，再归一化 ====================
+def apply_quality_gate(w_pair, q, beta=1.5):
+    """
+    w_pair: (M,M) 上三角已填充的权重矩阵（对角为0）
+    q: (M,) 模态质量，范围 [0,1]
+    beta: 幂次，放大 HH、抑制 LL
+    返回：归一化后的新权重（保持上三角，其余为 0）
+    """
+    M = w_pair.size(0)
+    # 构造质量门控矩阵（对称）
+    q_gate = (q[:, None] * q[None, :]).pow(beta)
+    # 仅作用在上三角已有权重位置
+    w_new = w_pair * q_gate
+    # 归一化（仅对非对角元素）
+    mask = ~torch.eye(M, dtype=torch.bool, device=w_pair.device)
+    s = w_new[mask].sum()
+    if s.item() > 0:
+        w_new = w_new / s
+    return w_new
+
+
+def compute_instance_relation(instance, n_views, weighting_method="MMD"):
+    w = torch.zeros((n_views, n_views), device=device)
+    for i in range(n_views):
+        for j in range(i + 1, n_views):
+            if weighting_method == "MMD":
+                w_ij = MMD(instance[i], instance[j])
+            elif weighting_method == "JSD":
+                w_ij = JSD(instance[i], instance[j])
+
+            w[i][j] = torch.exp(-w_ij)
+    w = w / torch.sum(w)
+    return w
+
+
+def MMD(distribution_p, distribution_q, get_norm=True):
+    n = distribution_p.size(0)
+
+    if get_norm:
+        p = nn.functional.normalize(distribution_p)
+        q = nn.functional.normalize(distribution_q)
+    else:
+        p = distribution_p
+        q = distribution_q
+
+    p_sim = torch.matmul(p, p.t())
+    q_sim = torch.matmul(q, q.t())
+    pq_sim = torch.matmul(p, q.t())
+
+    mmd = (torch.sum(p_sim) + torch.sum(q_sim) - 2 * torch.sum(pq_sim)) / (n * n)
+    return mmd
+
+
+def jsd_prob(distribution_p, distribution_q, get_softmax=True, eps=1e-12):
+    """
+    Jensen-Shannon Divergence for probability vectors:
+    JSD(u||v) = 0.5*KL(u||m) + 0.5*KL(v||m), m = (u+v)/2
+    这里用于度量两个模态在簇分布上的差异（越小越一致）。
+    """
+    if get_softmax:
+        u = nn.functional.softmax(distribution_p, dim=1)
+        v = nn.functional.softmax(distribution_q, dim=1)
+    else:
+        u = distribution_p
+        v = distribution_q
+    m = 0.5 * (u + v)
+    kl_um = (u * (torch.log(u + eps) - torch.log(m + eps))).sum(-1)
+    kl_vm = (v * (torch.log(v + eps) - torch.log(m + eps))).sum(-1)
+    return 0.5 * (kl_um + kl_vm)
+
+
+def JSD(distribution_p, distribution_q, get_softmax=True):
+    KL = torch.nn.KLDivLoss(reduction="batchmean")
+    if get_softmax:
+        p = nn.functional.softmax(distribution_p, dim=1)
+        q = nn.functional.softmax(distribution_q, dim=1)
+    else:
+        p = distribution_p
+        q = distribution_q
+    log = ((p + q) / 2).log()
+    jsd = (KL(log, p) + KL(log, q)) / 2
+    return jsd
+
+
+def compute_cluster_relation(local, n_views):
+    w = torch.zeros((n_views, n_views), device=device)
+    for i in range(n_views):
+        for j in range(i + 1, n_views):
+            i_pred = local[i].detach().argmax(dim=1)
+            i_pred = i_pred.cpu().detach().numpy()
+
+            j_pred = local[j].detach().argmax(dim=1)
+            j_pred = j_pred.cpu().detach().numpy()
+
+            w_ij = normalized_mutual_info_score(i_pred, j_pred)
+            w[i][j] = torch.exp(torch.tensor(w_ij))
+
+    w = w / torch.sum(w)
+    return w
+
+
+def plot(loss, acc, nmi, best_acc, best_nmi):
+    # y_loss = loss  # loss值，即y轴
+    # x = range(len(y_loss))  # loss的数量，即x轴
+    #
+    # fig, ax_acc = plt.subplots()
+    # ax_loss = ax_acc.twinx()
+    #
+    #
+    # ax_acc.plot(x, acc, linewidth=2, linestyle="solid", label="acc", color='blue')
+    # ax_acc.set_xlabel('Epochs')
+    # ax_acc.set_ylabel('ACC')
+    # ax_acc.set_title('Lambda: {:.2f}, Gama: {:.2f}, Final acc: {:.4f}'.format(args.instance_hyper_parameters, args.cluster_hyper_parameters, best_acc))
+    #
+    # ax_loss.plot(x, loss, linewidth=2, linestyle="solid", label="loss", color='red')
+    # ax_loss.set_ylabel('Loss')
+    #
+    # plt.show()
+
+    y_loss = loss  # loss值，即y轴
+    x = range(len(y_loss))  # loss的数量，即x轴
+
+    fig, ax_acc = plt.subplots()
+    ax_loss = ax_acc.twinx()
+
+    # 绘制acc曲线
+    acc_line, = ax_acc.plot(x, acc, linewidth=2, linestyle="solid", label="acc", color='blue')
+    ax_acc.set_xlabel('Epochs')
+    ax_acc.set_ylabel('ACC and NMI')
+
+    # 绘制nmi曲线
+    nmi_line, = ax_acc.plot(x, nmi, linewidth=2, linestyle="dashed", label="nmi", color='green')
+
+    ax_acc.set_title('seed:{:.2f},acc: {:.4f},nmi: {:.4f}'.format(args.seed, best_acc, best_nmi))
+    # ax_acc.set_title('Lambda: {:.2f}, Gama: {:.2f}, Final acc: {:.4f}'.format(args.instance_hyper_parameters,
+    # args.cluster_hyper_parameters, best_acc))
+
+    # 绘制loss曲线
+    loss_line, = ax_loss.plot(x, loss, linewidth=2, linestyle="solid", label="loss", color='red')
+    ax_loss.set_ylabel('Loss')
+    # ax_acc.set_ylim(0, 1)
+    # 创建一个包含所有标签的图例
+    lines = [acc_line, nmi_line, loss_line]
+    labels = [line.get_label() for line in lines]
+    ax_loss.legend(lines, labels, loc='center right')
+
+    plt.show()
+
+
+def save_result(acc, nmi):
+    # 获取txt_path所在目录的路径
+    save_dir = os.path.dirname("../../results/")
+    # 如果目录不存在，则递归创建它
+    os.makedirs(save_dir, exist_ok=True)
+    txt_path = "../../results/{}.txt".format(args.data_name)
+
+    runs = len(acc)
+    with open(txt_path, 'w+') as f:
+        f.write('runs = {}'.format(runs))
+        f.write('\nlambda = {}'.format(args.instance_hyper_parameters))
+        f.write('\ngama = {}'.format(args.cluster_hyper_parameters))
+
+        f.write('\nAll of the ACC: ')
+        for i in range(runs):
+            f.write('{:.4f}  '.format(acc[i]))
+        f.write('\nAll of the NMI: ')
+        for j in range(runs):
+            f.write('{:.4f}  '.format(nmi[j]))
+
+
+if __name__ == '__main__':
+    main()
